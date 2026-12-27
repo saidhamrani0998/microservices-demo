@@ -1,100 +1,83 @@
-# Copyright 2022 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#      http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-# Definition of local variables
-locals {
-  base_apis = [
-    "container.googleapis.com",
-    "monitoring.googleapis.com",
-    "cloudtrace.googleapis.com",
-    "cloudprofiler.googleapis.com"
-  ]
-  memorystore_apis = ["redis.googleapis.com"]
-  cluster_name     = google_container_cluster.my_cluster.name
+resource "aws_vpc" "vpc_k8s" {
+  tags = {
+    Name = "DEV"
+  }
+  cidr_block = "10.0.0.0/16"
 }
 
-# Enable Google Cloud APIs
-module "enable_google_apis" {
-  source  = "terraform-google-modules/project-factory/google//modules/project_services"
-  version = "~> 18.0"
 
-  project_id                  = var.gcp_project_id
-  disable_services_on_destroy = false
+resource "aws_subnet" "subnet1_front" {
+  vpc_id = aws_vpc.vpc_k8s.id
+  cidr_block = "10.0.21.0/24"
+  availability_zone = "eu-west-3a"
 
-  # activate_apis is the set of base_apis and the APIs required by user-configured deployment options
-  activate_apis = concat(local.base_apis, var.memorystore ? local.memorystore_apis : [])
+  tags = {
+    Name = "dev_a_front"
+  }
 }
 
-# Create GKE cluster
-resource "google_container_cluster" "my_cluster" {
+resource "aws_subnet" "subnet2_front" {
+  vpc_id = aws_vpc.vpc_k8s.id
+  cidr_block = "10.0.13.0/24"
+  availability_zone = "eu-west-3b"
 
-  name     = var.name
-  location = var.region
+  tags = {
+    Name = "dev_b_front"
+  }
+}
 
-  # Enable autopilot for this cluster
-  enable_autopilot = true
+resource "aws_subnet" "subnet1_k8s" {
+  vpc_id = aws_vpc.vpc_k8s.id
+  cidr_block = "10.0.83.0/24"
+  availability_zone = "eu-west-3a"
 
-  # Set an empty ip_allocation_policy to allow autopilot cluster to spin up correctly
-  ip_allocation_policy {
+  tags = {
+    Name = "dev_a_backend"
+  }
+}
+
+resource "aws_subnet" "subnet2_k8s" {
+  vpc_id = aws_vpc.vpc_k8s.id
+  cidr_block = "10.0.57.0/24"
+  availability_zone = "eu-west-3b"
+
+  tags = {
+    Name = "dev_b_backend"
+  }
+}
+
+resource "aws_internet_gateway" "IGW" {
+  vpc_id = aws_vpc.vpc_k8s.id
+
+  tags = {
+    Name = "main_igw"
+  }
+}
+
+resource "aws_route_table" "rt_k8s_public" {
+  vpc_id = aws_vpc.vpc_k8s.id
+
+  tags = {
+    Name = "public_rt"
+  }
+}
+
+resource "aws_route" "public_route" {
+  route_table_id = aws_route_table.rt_k8s_public.id
+  destination_cidr_block = "0.0.0.0/0"
+  gateway_id = aws_internet_gateway.IGW.id
+}
+
+resource "aws_route_table_association" "public" {
+  for_each = {
+    subnet_1 = aws_subnet.subnet1_front.id
+    subnet_2 = aws_subnet.subnet2_front.id
   }
 
-  # Avoid setting deletion_protection to false
-  # until you're ready (and certain you want) to destroy the cluster.
-  # deletion_protection = false
-
-  depends_on = [
-    module.enable_google_apis
-  ]
+  subnet_id = each.value
+  route_table_id = aws_route_table.rt_k8s_public.id
 }
 
-# Get credentials for cluster
-module "gcloud" {
-  source  = "terraform-google-modules/gcloud/google"
-  version = "~> 4.0"
+resource "aws_nat_gateway" "public_nt_gw" {
 
-  platform              = "linux"
-  additional_components = ["kubectl", "beta"]
-
-  create_cmd_entrypoint = "gcloud"
-  # Module does not support explicit dependency
-  # Enforce implicit dependency through use of local variable
-  create_cmd_body = "container clusters get-credentials ${local.cluster_name} --zone=${var.region} --project=${var.gcp_project_id}"
-}
-
-# Apply YAML kubernetes-manifest configurations
-resource "null_resource" "apply_deployment" {
-  provisioner "local-exec" {
-    interpreter = ["bash", "-exc"]
-    command     = "kubectl apply -k ${var.filepath_manifest} -n ${var.namespace}"
-  }
-
-  depends_on = [
-    module.gcloud
-  ]
-}
-
-# Wait condition for all Pods to be ready before finishing
-resource "null_resource" "wait_conditions" {
-  provisioner "local-exec" {
-    interpreter = ["bash", "-exc"]
-    command     = <<-EOT
-    kubectl wait --for=condition=AVAILABLE apiservice/v1beta1.metrics.k8s.io --timeout=180s
-    kubectl wait --for=condition=ready pods --all -n ${var.namespace} --timeout=280s
-    EOT
-  }
-
-  depends_on = [
-    resource.null_resource.apply_deployment
-  ]
 }
